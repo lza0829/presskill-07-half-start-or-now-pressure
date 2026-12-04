@@ -126,5 +126,44 @@ def init_schema(conn: sqlite3.Connection) -> None:
           projection TEXT NOT NULL,
           at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS settings (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL
+        );
         """
     )
+    # 口径（半压收口听起压分还是听现压分）持久化，重开后仍可读。
+    conn.execute(
+        "INSERT OR IGNORE INTO settings(key, value) VALUES('half_mode', '现压')"
+    )
+    # 旧库补列：起压分、收口压分、触发分、放行、口径、来源、半压行号都要落盘。
+    _ensure_columns(
+        conn,
+        "inflight",
+        [
+            ("proc_id", "INTEGER"),
+            ("score_at_close", "REAL"),
+            ("trigger_at_start", "REAL"),
+            ("allow_kill", "TEXT NOT NULL DEFAULT '否'"),
+            ("anchor", "TEXT NOT NULL DEFAULT '现压'"),
+            ("admit", "TEXT NOT NULL DEFAULT '否'"),
+        ],
+    )
+    _ensure_columns(
+        conn,
+        "kill_log",
+        [
+            ("source", "TEXT NOT NULL DEFAULT '直杀'"),
+            ("inflight_id", "INTEGER"),
+            ("payload_len", "INTEGER"),
+            ("sign", "TEXT NOT NULL DEFAULT '灰签'"),
+        ],
+    )
+
+
+def _ensure_columns(conn: sqlite3.Connection, table: str, columns: list[tuple[str, str]]) -> None:
+    """SQLite 的 CREATE TABLE IF NOT EXISTS 不会给旧库补列，这里按需 ALTER。"""
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    for name, decl in columns:
+        if name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")

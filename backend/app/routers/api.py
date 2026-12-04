@@ -14,6 +14,9 @@ class PressureBumpIn(BaseModel):
 
 class KillIn(BaseModel):
     proc_id: int
+    # 显式挂到某笔半压时传行号；direct=True 表示不经半压，单独记直杀袋。
+    inflight_id: int | None = None
+    direct: bool = False
 
 
 class ThrottleIn(BaseModel):
@@ -86,23 +89,24 @@ def bump_up(body: PressureBumpIn):
         om.add_event(conn, nid, "加压", f"+{body.delta_mb}")
         # open half-pressure if crossing trigger
         rules = om.get_rules(conn)
+        opened = None
         if p.get("score", 0) >= float(rules.get("trigger_score", 85)):
-            conn.execute(
-                "INSERT INTO inflight(node_id, kind, target, state, score_at_start, at) VALUES (?,?,?,?,?,?)",
-                (nid, "升压", "自动", "进行中", p.get("score", 0), now()),
-            )
+            opened = om.half_open(conn, nid, "升压", "自动")
+            om.add_event(conn, nid, "半压开", f"{opened['id']}|自动")
         om.refresh_verify(conn, nid)
-        return {"节点": nid, "压感": p}
+        return {"节点": nid, "压感": p, "半压": opened}
 
 
 @router.post("/压感/降压")
 def bump_down(body: PressureBumpIn):
     with db() as conn:
         nid = om.active_node_id(conn)
+        before = float(om.get_pressure(conn, nid).get("score") or 0)
         p = om.bump_pressure(conn, nid, -abs(int(body.delta_mb)))
-        om.add_event(conn, nid, "降压", f"-{body.delta_mb}")
+        om.add_event(conn, nid, "降压", f"-{body.delta_mb}|{before}->{p.get('score',0)}")
+        # 降压只动压感，不动在途半压的任何一格；收口时才判定。
         om.refresh_verify(conn, nid)
-        return {"节点": nid, "压感": p}
+        return {"节点": nid, "压感": p, "降压前分": before, "降压后分": p.get("score", 0)}
 
 
 @router.get("/候选")
@@ -137,6 +141,26 @@ def do_kill(body: KillIn):
         if not proc:
             raise HTTPException(404, "进程不存在")
         name = proc["name"]
+
+        # 直杀与挂半压互斥：direct=True 时无视 inflight_id，另袋登记。
+        inflight_id = None if body.direct else body.inflight_id
+
+        # 先过压规/限流/护名，再过半压放行。半压未放行者不得按高压放行处决。
+        gate = None
+        try:
+            gate = om.half_kill_gate(conn, nid, inflight_id)
+        except LookupError as e:
+            raise HTTPException(404, str(e))
+        source = "半压" if inflight_id is not None else "直杀"
+        # 直杀灰签：不经半压的处决回执打灰签，与半压的绿签分开对读。
+        grey = source == "直杀"
+        sign = "灰签" if grey else "绿签"
+        payload = (
+            f"半|{inflight_id}|{body.proc_id}"
+            if inflight_id is not None
+            else f"直|{body.proc_id}"
+        )
+
         result = "成功"
         if rules.get("frozen") == "是":
             result = "失败:压规已冻结"
@@ -144,6 +168,8 @@ def do_kill(body: KillIn):
             result = "失败:仅限流禁处决"
         elif th.get("mode") == "开启" and rules.get("throttle_only") == "是":
             result = "失败:限流档禁处决"
+        elif gate and gate.get("放行") != "是":
+            result = f"失败:{gate.get('理由', '半压未放行')}"
         elif proc["alive"] != "是":
             result = "失败:已死"
         elif int(proc["id"]) in om.protected_ids(conn, nid):
@@ -156,12 +182,19 @@ def do_kill(body: KillIn):
             om.bump_pressure(conn, nid, -int(proc["rss_mb"]))
             score = float(om.get_pressure(conn, nid).get("score") or 0)
         conn.execute(
-            "INSERT INTO kill_log(node_id, proc_id, proc_name, result, score_seen, at) VALUES (?,?,?,?,?,?)",
-            (nid, body.proc_id, name, result, score, now()),
+            "INSERT INTO kill_log(node_id, proc_id, proc_name, result, score_seen, source, "
+            "inflight_id, payload_len, sign, at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                nid, body.proc_id, name, result, score, source, inflight_id,
+                len(payload), sign, now(),
+            ),
         )
-        om.add_event(conn, nid, "处决", f"{result}|{name}")
+        om.add_event(conn, nid, "处决", f"{result}|{source}|{sign}|{name}")
         om.refresh_verify(conn, nid)
-        return {"结果": result, "进程": name, "压感分": score}
+        out = {"结果": result, "进程": name, "压感分": score, "来源": source, "载荷": payload, "签": sign}
+        if gate:
+            out["半压"] = {k: gate.get(k) for k in ("口径", "放行", "理由", "听分", "触发分", "过阈")}
+        return out
 
 
 @router.get("/限流")
@@ -339,35 +372,69 @@ def inflight_list():
         rows = conn.execute(
             "SELECT * FROM inflight WHERE node_id=? ORDER BY id DESC LIMIT 30", (nid,)
         ).fetchall()
-        return {"节点": nid, "半压": [row_dict(r) for r in rows]}
+        return {
+            "节点": nid,
+            "口径": om.get_half_mode(conn),
+            "半压": [row_dict(r) for r in rows],
+        }
 
 
 @router.post("/半压")
 def inflight_open(body: InflightIn):
     with db() as conn:
         nid = om.active_node_id(conn)
-        p = om.get_pressure(conn, nid)
-        conn.execute(
-            "INSERT INTO inflight(node_id, kind, target, state, score_at_start, at) VALUES (?,?,?,?,?,?)",
-            (nid, body.kind, body.target, "进行中", float(p.get("score") or 0), now()),
-        )
-        om.add_event(conn, nid, "半压开", body.target)
-        return {"结果": "成功"}
+        row = om.half_open(conn, nid, body.kind, body.target)
+        om.add_event(conn, nid, "半压开", f"{row['id']}|{body.target}")
+        om.refresh_verify(conn, nid)
+        return {"结果": "成功", "半压": row}
 
 
 @router.post("/半压/收口")
 def inflight_finish(body: InflightFinishIn):
     with db() as conn:
         nid = om.active_node_id(conn)
-        row = conn.execute(
-            "SELECT * FROM inflight WHERE id=? AND node_id=?", (body.id, nid)
-        ).fetchone()
-        if not row:
-            raise HTTPException(404, "半压行不存在")
-        state = "完成" if body.success else "失败"
-        conn.execute("UPDATE inflight SET state=? WHERE id=?", (state, body.id))
-        om.add_event(conn, nid, "半压收", f"{body.id}|{state}")
-        return {"结果": state}
+        try:
+            out = om.half_close(conn, nid, body.id, body.success)
+        except LookupError as e:
+            raise HTTPException(404, str(e))
+        except ValueError as e:
+            raise HTTPException(409, str(e))
+        om.add_event(
+            conn, nid, "半压收",
+            f"{body.id}|{out['state']}|听{out['口径']}={out['听分']}|触发{out['触发分']}|收口压分{out['score_at_close']}",
+        )
+        om.refresh_verify(conn, nid)
+        return {
+            "结果": out["state"],
+            "半压": out,
+            "收口压分": out["score_at_close"],
+            "起压分": out["score_at_start"],
+            "口径": out["口径"],
+            "放行": out["admit"],
+        }
+
+
+@router.get("/口径")
+def half_mode_get():
+    with db() as conn:
+        nid = om.active_node_id(conn)
+        return {"节点": nid, "口径": om.get_half_mode(conn), "可选": list(om.HALF_MODES)}
+
+
+class HalfModeIn(BaseModel):
+    mode: str
+
+
+@router.post("/口径")
+def half_mode_set(body: HalfModeIn):
+    with db() as conn:
+        nid = om.active_node_id(conn)
+        try:
+            mode = om.set_half_mode(conn, body.mode)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        om.add_event(conn, nid, "改口径", mode)
+        return {"节点": nid, "口径": mode}
 
 
 @router.get("/对读")
